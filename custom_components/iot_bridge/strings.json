@@ -1,0 +1,1 @@
+{"config":{"step":{"user":{"title":"IoT Bridge","data":{"name":"Location","application_id":"ChirpStack application ID","dev_eui":"DevEUI"}}},"error":{"invalid_input":"Invalid application ID or DevEUI"},"abort":{"already_configured":"Bridge already configured"}}}
