@@ -10,3 +10,6 @@ def encode(slot,on,transaction):
     if not 1<=slot<=8 or not 0<=transaction<=255:
         raise ValueError('Invalid command')
     return base64.b64encode(bytes([179,1,1,slot,int(on),transaction])).decode()
+
+def encode_status(transaction):
+    return base64.b64encode(bytes([179,1,3,transaction])).decode()

@@ -1,11 +1,13 @@
+import asyncio
 import json
+from datetime import datetime, timezone
 import time
 import logging
 from datetime import timedelta
 from homeassistant.components import mqtt
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
-from .protocol import decode, encode
+from .protocol import decode, encode, encode_status
 DOMAIN='iot_bridge'
 _LOGGER=logging.getLogger(__name__)
 
@@ -22,6 +24,13 @@ class Bridge:
         self.rssi=self.snr=None
         self.last_id=None
         self.tx=0
+        self.lock=asyncio.Lock()
+        self.waiters={}
+        self.tasks={}
+        self.last_seen=None
+        self.retries=0
+        self.failed=0
+        self.closed=False
     @property
     def available(self):
         return bool(self.last and time.monotonic()-self.last<2700)
@@ -38,26 +47,74 @@ class Bridge:
         self.online=online & known
         self.on=on & self.online
         self.last=time.monotonic()
+        self.last_seen=datetime.now(timezone.utc)
+        waiter=self.waiters.get(tx)
+        if waiter and not waiter.done() and result:
+            waiter.set_result((online,on,result))
         rx=d.get('rxInfo',[])
         if rx:
             best=max(rx,key=lambda r:r.get('rssi',-999))
             self.rssi=best.get('rssi'); self.snr=best.get('snr')
         async_dispatcher_send(self.hass,self.signal)
-    async def command(self,slot,on):
+    async def exchange(self,slot=None,on=None):
         self.tx=(self.tx+1)%256
-        await mqtt.async_publish(self.hass,self.topic+'/command/down',json.dumps({'devEui':self.eui,'confirmed':False,'fPort':10,'data':encode(slot,on,self.tx)}),qos=0,retain=False)
+        tx=self.tx
+        future=asyncio.get_running_loop().create_future()
+        self.waiters[tx]=future
+        try:
+            data=encode_status(tx) if slot is None else encode(slot,on,tx)
+            await mqtt.async_publish(self.hass,self.topic+'/command/down',json.dumps({'devEui':self.eui,'confirmed':False,'fPort':10,'data':data}),qos=0,retain=False)
+            return await asyncio.wait_for(future,25)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self.waiters.pop(tx,None)
+    async def refresh_status(self):
+        async with self.lock:
+            if not self.closed:
+                return await self.exchange()
+    async def command(self,slot,on):
+        old=self.tasks.get(slot)
+        if old: old.cancel()
+        task=self.hass.async_create_task(self.run_command(slot,on))
+        self.tasks[slot]=task
+        def cleanup(t):
+            if self.tasks.get(slot) is t: self.tasks.pop(slot,None)
+        task.add_done_callback(cleanup)
+    async def run_command(self,slot,on):
+        bit=1<<(slot-1)
+        def matches(reply):
+            return reply is not None and bool(reply[0]&bit) and bool(reply[1]&bit)==on
+        try:
+            async with self.lock:
+                for attempt in range(3):
+                    if self.closed: return
+                    if attempt: self.retries+=1
+                    reply=await self.exchange(slot,on)
+                    if matches(reply) and reply[2]==1: return
+                    status=await self.exchange()
+                    if matches(status) and status[2]==3: return
+                    if status is None: break
+                self.failed+=1
+                _LOGGER.warning('Command not confirmed for slot %s',slot)
+        finally:
+            async_dispatcher_send(self.hass,self.signal)
+    def close(self):
+        self.closed=True
+        for task in list(self.tasks.values()): task.cancel()
     async def tick(self,now):
         async_dispatcher_send(self.hass,self.signal)
 
 async def async_setup_entry(hass,entry):
     b=Bridge(hass,entry)
     hass.data.setdefault(DOMAIN,{})[entry.entry_id]=b
-    await hass.config_entries.async_forward_entry_setups(entry,['switch','sensor','binary_sensor'])
+    await hass.config_entries.async_forward_entry_setups(entry,['switch','sensor','binary_sensor','button'])
     entry.async_on_unload(await mqtt.async_subscribe(hass,b.topic+'/event/up',b.receive,qos=0))
     entry.async_on_unload(async_track_time_interval(hass,b.tick,timedelta(seconds=30)))
+    entry.async_on_unload(b.close)
     return True
 
 async def async_unload_entry(hass,entry):
-    ok=await hass.config_entries.async_unload_platforms(entry,['switch','sensor','binary_sensor'])
+    ok=await hass.config_entries.async_unload_platforms(entry,['switch','sensor','binary_sensor','button'])
     if ok: hass.data[DOMAIN].pop(entry.entry_id)
     return ok
