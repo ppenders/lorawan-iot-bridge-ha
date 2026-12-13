@@ -7,7 +7,7 @@ from datetime import timedelta
 from homeassistant.components import mqtt
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
-from .protocol import decode, encode, encode_status
+from .protocol import decode, encode, encode_status, decode_diagnostics
 DOMAIN='iot_bridge'
 _LOGGER=logging.getLogger(__name__)
 
@@ -31,6 +31,7 @@ class Bridge:
         self.retries=0
         self.failed=0
         self.closed=False
+        self.uptime=self.free_heap=self.min_heap=self.largest_heap=self.boot_count=self.reset_reason=self.watchdog=self.memory_latch=None
     @property
     def available(self):
         return bool(self.last and time.monotonic()-self.last<2700)
@@ -40,8 +41,14 @@ class Bridge:
             if d['deviceInfo']['devEui'].lower()!=self.eui or d['fPort']!=11: return
             if d.get('deduplicationId') and d['deduplicationId']==self.last_id: return
             known,online,on,tx,result=decode(d['data'])
+            diag=decode_diagnostics(d['data'])
         except (ValueError,KeyError,TypeError):
             return
+        if diag is not None:
+            self.uptime,self.free_heap,self.min_heap,self.largest_heap,self.boot_count,reason,flags=diag
+            self.reset_reason={0:"Unknown",1:"Power on",2:"External",3:"Software",4:"Panic",5:"Interrupt watchdog",6:"Task watchdog",7:"Watchdog",8:"Deep sleep",9:"Brownout",10:"SDIO"}.get(reason,str(reason))
+            self.watchdog="Active" if flags&1 else "Inactive"
+            self.memory_latch="Set" if flags&2 else "Clear"
         self.last_id=d.get('deduplicationId')
         self.known|=known
         self.online=online & known
